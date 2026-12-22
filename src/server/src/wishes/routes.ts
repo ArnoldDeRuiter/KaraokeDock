@@ -4,7 +4,7 @@ import { query } from '../db.js';
 import { logger } from '../logger.js';
 import { searchSongs } from './clients.js';
 import { getWishesConfig } from './config.js';
-import { addWish, listWishes } from './service.js';
+import { addWish, checkWish, listWishes } from './service.js';
 
 const MAX_LENGTH = 200;
 
@@ -45,6 +45,13 @@ export function createWishesRoutes(deps: {
     if (!singer) return res.status(400).json({ error: 'Enter your name first' });
     const { status, body } = await addWish(config, artist, title, singer);
     if (status === 201) deps.onChange();
+    res.status(status).json(body);
+  });
+
+  router.post('/wishes/:id/check', deps.queueLimiter, async (req, res) => {
+    if (!/^\d{1,9}$/.test(String(req.params.id))) return res.status(400).json({ error: 'invalid id' });
+    const { status, body } = await checkWish(config, Number(req.params.id));
+    if (status === 200) deps.onChange();
     res.status(status).json(body);
   });
 

@@ -156,6 +156,35 @@ export class Lidarr {
     }
   }
 
+  /** Lidarr handles one disk job at a time; this is how far the scan is that imports wait for. */
+  async scanStatus(): Promise<string | null> {
+    const scan = (await this.call('command')).find((command: any) =>
+      command.name === 'RescanFolders' && command.status === 'started');
+    if (!scan) return null;
+    const files = /(\d+)\/(\d+)/.exec(scan.message ?? '');
+    return files && /reading/i.test(scan.message)
+      ? `Lidarr is scanning, ${Math.floor((Number(files[1]) / Number(files[2])) * 100)}%`
+      : 'Lidarr is finishing a scan';
+  }
+
+  /** Look at the download clients now, and import what is finished. */
+  async checkDownloads(): Promise<void> {
+    await this.call('command', 'POST', { name: 'RefreshMonitoredDownloads' });
+  }
+
+  /** Rescans only this artist's folders; null when Lidarr does not know the artist or the folder is missing. */
+  async rescanArtist(artist: string, exists: (path: string) => Promise<boolean>): Promise<number | null> {
+    const artists = (await this.call('artist')).filter((row: any) => sameName(row.artistName, artist));
+    const known: any[] = [];
+    for (const row of artists) if (row.path && await exists(row.path)) known.push(row);
+    if (!known.length) return null;
+    const command = await this.call('command', 'POST', {
+      name: 'RescanFolders', folders: known.map((row) => row.path), artistIds: known.map((row) => row.id),
+      filter: 'matched', addNewArtists: false,
+    });
+    return command.id;
+  }
+
   /** Download progress in percent, or null when nothing is downloading for this album. */
   async progress(albumId: number): Promise<number | null> {
     const { records } = await this.call('queue?page=1&pageSize=500&includeAlbum=false');

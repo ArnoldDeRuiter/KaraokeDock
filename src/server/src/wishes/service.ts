@@ -48,6 +48,10 @@ export class WishProcessor {
     const age = now - new Date(wish.step_started_at).getTime();
     switch (wish.status) {
       case 'new': {
+        // Trying again starts with a rescan of the artist's folder; the song may be there by now.
+        if (wish.command_id && age < LIMITS_MS.searching && !(await this.lidarr.searchFinished(wish.command_id))) {
+          return { detail: (await this.lidarr.scanStatus()) ?? 'Checking the music library' };
+        }
         const owned = await this.lidarr.findOwned(wish.artist, wish.title);
         if (owned) return this.handOver(wish, owned);
         return this.tryNext(await this.releaseGroups(wish.artist, wish.title));
@@ -61,7 +65,10 @@ export class WishProcessor {
           return this.handOver(wish, file);
         }
         const progress = await this.lidarr.progress(albumId);
-        if (progress !== null && age < LIMITS_MS.downloading) return { status: 'downloading', detail: `${progress}%` };
+        if (progress !== null && age < LIMITS_MS.downloading) {
+          const detail = progress < 100 ? `${progress}%` : (await this.lidarr.scanStatus()) ?? 'Downloaded, being added';
+          return { status: 'downloading', detail };
+        }
         // Gone from the queue: imported a moment ago, or failed and searched again. Give it the same
         // time as a new search before trying another album.
         if (progress === null && wish.status === 'downloading') return { status: 'searching', detail: null };
@@ -75,6 +82,24 @@ export class WishProcessor {
       default:
         return {};
     }
+  }
+
+  /** The "check now" button: pushes the service this wish is waiting for. */
+  async check(wish: Wish): Promise<string> {
+    if (wish.status === 'preparing') {
+      await this.nightingale.scan();
+      return 'Asked Nightingale to look again';
+    }
+    const scan = await this.lidarr.scanStatus();
+    if (wish.status === 'downloading' || wish.status === 'searching') {
+      await this.lidarr.checkDownloads();
+      return scan ? `${scan}. The song is added right after that` : 'Asked Lidarr to check the download now';
+    }
+    return scan ?? 'Checking now';
+  }
+
+  rescanArtist(artist: string): Promise<number | null> {
+    return this.lidarr.rescanArtist(artist, async (folder) => (await stat(folder).catch(() => null)) !== null);
   }
 
   private async tryNext(candidates: string[]): Promise<Changes> {
@@ -150,7 +175,12 @@ export function startWishes(onChange: () => void): void {
   const config = getWishesConfig();
   if (!config) return;
   const processor = new WishProcessor(config);
+  let timer: NodeJS.Timeout | undefined;
+  let running = false;
   const run = async () => {
+    if (running) return;
+    running = true;
+    clearTimeout(timer);
     try {
       const open = await query<Wish>(
         `SELECT * FROM song_wishes WHERE status NOT IN ('ready', 'failed') ORDER BY id`,
@@ -170,10 +200,53 @@ export function startWishes(onChange: () => void): void {
     } catch (error) {
       logger.warn('[wishes] could not read the wishes:', error);
     }
-    setTimeout(run, INTERVAL_MS).unref();
+    running = false;
+    timer = setTimeout(run, INTERVAL_MS);
+    timer.unref();
   };
   logger.info('[wishes] song requests through Lidarr are on');
-  void run();
+  runNow = () => void run();
+  runNow();
+}
+
+let runNow = () => {};
+const lastCheck = new Map<number, number>();
+const CHECK_PAUSE_MS = 20_000;
+
+/** Forces the next step of an open wish, or tries a failed one again. */
+export async function checkWish(config: WishesConfig, id: number): Promise<{ status: number; body: unknown }> {
+  const wish = (await query<Wish>('SELECT * FROM song_wishes WHERE id = $1', [id])).rows[0];
+  if (!wish) return { status: 404, body: { error: 'This request is gone' } };
+  if (wish.status === 'ready') return { status: 200, body: { message: 'This song is ready' } };
+  const now = Date.now();
+  if (now - (lastCheck.get(id) ?? 0) < CHECK_PAUSE_MS) {
+    return { status: 429, body: { error: 'Checked a moment ago, wait a few seconds' } };
+  }
+  lastCheck.set(id, now);
+  const processor = new WishProcessor(config);
+  try {
+    if (wish.status !== 'failed') {
+      const message = await processor.check(wish);
+      runNow();
+      return { status: 200, body: { message } };
+    }
+    const commandId = await processor.rescanArtist(wish.artist);
+    const reopened = await query(
+      `UPDATE song_wishes SET status = 'new', detail = NULL, candidates = '[]', album_id = NULL, command_id = $2,
+              song_path = NULL, song_hash = NULL, updated_at = now(), step_started_at = now()
+        WHERE id = $1 AND status = 'failed'
+          AND NOT EXISTS (SELECT 1 FROM song_wishes o WHERE o.song_key = song_wishes.song_key AND o.status NOT IN ('ready', 'failed'))
+          AND (SELECT count(*) FROM song_wishes o WHERE o.status NOT IN ('ready', 'failed')) < $3
+        RETURNING id`,
+      [id, commandId, config.maxOpen],
+    );
+    if (!reopened.rows[0]) return { status: 409, body: { error: 'Already on its way, or too many songs at once' } };
+    runNow();
+    return { status: 200, body: { message: 'Trying again' } };
+  } catch (error) {
+    logger.warn(`[wishes] check of "${wish.artist} - ${wish.title}" failed:`, error);
+    return { status: 502, body: { error: 'Lidarr or Nightingale does not answer right now' } };
+  }
 }
 
 const LIST = `SELECT id, artist, title, requested_by, status, detail, created_at FROM song_wishes`;

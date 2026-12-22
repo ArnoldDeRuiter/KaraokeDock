@@ -56,6 +56,7 @@
 }
 
 .song-wishes li div {
+  flex: 1;
   min-width: 0;
 }
 
@@ -78,4 +79,17 @@
 .song-wishes .song-wishes-status.ready {
   color: var(--color-text-primary);
   font-weight: 700;
+}
+
+.song-wishes-check {
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font-size: 20px;
+  cursor: pointer;
 }

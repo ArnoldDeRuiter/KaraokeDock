@@ -79,6 +79,19 @@ export default function SongWishes({
     }
   }
 
+  async function check(id: number) {
+    setBusy(true);
+    try {
+      setMessage((await api(`/api/wishes/${id}/check`, { method: "POST", headers })).message);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+      await load();
+      setTimeout(() => void load(), 3000);
+    }
+  }
+
   async function wish(hit: SongHit) {
     setBusy(true);
     try {
@@ -152,9 +165,22 @@ export default function SongWishes({
                     <small>{item.artist}{item.requested_by ? ` · for ${item.requested_by}` : ""}</small>
                   </div>
                   <small className={`song-wishes-status ${item.status}`}>
-                    {item.status === "failed" ? item.detail : STATUS_TEXT[item.status]}
-                    {item.status !== "failed" && item.detail ? ` ${item.detail}` : ""}
+                    {item.detail && !/^\d+%$/.test(item.detail)
+                      ? item.detail
+                      : `${STATUS_TEXT[item.status]} ${item.detail ?? ""}`}
                   </small>
+                  {item.status !== "ready" && (
+                    <button
+                      type="button"
+                      className="song-wishes-check"
+                      disabled={busy}
+                      title={item.status === "failed" ? "Try again" : "Check now"}
+                      aria-label={`${item.status === "failed" ? "Try again" : "Check now"}: ${item.title}`}
+                      onClick={() => void check(item.id)}
+                    >
+                      ↻
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
