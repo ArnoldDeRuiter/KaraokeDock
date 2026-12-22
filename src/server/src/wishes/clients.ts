@@ -124,12 +124,23 @@ export class Lidarr {
           addOptions: { monitor: 'none', searchForMissingAlbums: false },
         },
       });
+      await this.waitForRefresh(album.artistId);
     } else {
       if ((album.statistics?.trackFileCount ?? 0) > 0) return null;
       await this.setMonitored(album.id, true);
     }
     const command = await this.call('command', 'POST', { name: 'AlbumSearch', albumIds: [album.id] });
     return { albumId: album.id, commandId: command.id };
+  }
+
+  /** Lidarr loads a new artist's albums after adding it; a search before that rejects every release. */
+  private async waitForRefresh(artistId: number): Promise<void> {
+    for (let i = 0; i < 40; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      const busy = (await this.call('command')).some((command: any) => command.name === 'RefreshArtist'
+        && ['queued', 'started'].includes(command.status) && command.body?.artistIds?.includes(artistId));
+      if (!busy) return;
+    }
   }
 
   /** Unmonitored albums are never upgraded or replaced later. */
