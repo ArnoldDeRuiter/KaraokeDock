@@ -8,7 +8,7 @@ export function normalize(value: string): string {
     .replace(/\s[([]?(feat|ft|featuring)\.?\s.*$/, '')
     .replace(/\s*[([][^)\]]*\b(remaster(ed)?|version|edit|mono|stereo)\b[^)\]]*[)\]]/g, '')
     .replace(/\s-\s.*\b(remaster(ed)?|version|edit|mono|stereo)\b.*$/, '')
-    .replace(/['’`´]/g, '')
+    .replace(/['’`´.]/g, '')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .replace(/^the /, '')
     .trim();
