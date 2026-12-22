@@ -1,0 +1,193 @@
+import type { WishesConfig } from './config.js';
+import { sameName } from './match.js';
+
+const USER_AGENT = 'KaraokeDock (https://github.com/haggardj2/KaraokeDock)';
+
+async function request(url: string, init: RequestInit = {}, timeoutMs = 60_000): Promise<any> {
+  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  const text = await response.text();
+  // The URL never holds a key: Lidarr gets it in a header.
+  if (!response.ok) throw new Error(`${new URL(url).pathname} answered ${response.status}: ${text.slice(0, 200)}`);
+  return text ? JSON.parse(text) : null;
+}
+
+export interface SongHit {
+  id: number;
+  title: string;
+  artist: string;
+  album: string;
+  durationSec: number;
+}
+
+export async function searchSongs(q: string): Promise<SongHit[]> {
+  const result = await request(`https://api.deezer.com/search?limit=15&q=${encodeURIComponent(q)}`, {}, 10_000);
+  if (result?.error) throw new Error(`Song search failed: ${result.error.message}`);
+  const seen = new Set<string>();
+  return (result?.data ?? [])
+    .map((row: any) => ({
+      id: Number(row.id),
+      title: String(row.title ?? ''),
+      artist: String(row.artist?.name ?? ''),
+      album: String(row.album?.title ?? ''),
+      durationSec: Number(row.duration) || 0,
+    }))
+    .filter((hit: SongHit) => {
+      const key = `${hit.artist}|${hit.title}`.toLowerCase();
+      if (!hit.title || !hit.artist || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+const quoted = (value: string) => `"${value.replace(/["\\]/g, ' ')}"`;
+
+/** MusicBrainz release groups that hold the song: studio albums first (easiest to find), then singles and EPs. */
+export async function findReleaseGroups(artist: string, title: string): Promise<string[]> {
+  const query = `recording:${quoted(title)} AND artist:${quoted(artist)} AND status:official`;
+  const result = await request(
+    `https://musicbrainz.org/ws/2/recording?fmt=json&limit=100&query=${encodeURIComponent(query)}`,
+    { headers: { 'User-Agent': USER_AGENT } },
+    20_000,
+  );
+  const order = ['Album', 'Single', 'EP'];
+  const groups = new Map<string, number>();
+  for (const recording of result?.recordings ?? []) {
+    if (!sameName(String(recording.title), title)) continue;
+    if (!sameName(String(recording['artist-credit']?.[0]?.name ?? ''), artist)) continue;
+    for (const release of recording.releases ?? []) {
+      const group = release['release-group'];
+      const rank = order.indexOf(group?.['primary-type']);
+      const credit = release['artist-credit']?.[0]?.name;
+      if (rank < 0 || group['secondary-types']?.length) continue;
+      if (credit && !sameName(String(credit), artist)) continue;
+      groups.set(group.id, rank);
+    }
+  }
+  // At most two albums, so a hit on many reissues still leaves room for the single.
+  const sorted = [...groups].sort((a, b) => a[1] - b[1]);
+  return [...sorted.filter(([, rank]) => rank === 0).slice(0, 2), ...sorted.filter(([, rank]) => rank > 0).slice(0, 2)]
+    .map(([id]) => id);
+}
+
+export class Lidarr {
+  constructor(private readonly config: WishesConfig) {}
+
+  private call(path: string, method = 'GET', body?: unknown): Promise<any> {
+    return request(`${this.config.lidarrUrl}/api/v1/${path}`, {
+      method,
+      headers: { 'X-Api-Key': this.config.lidarrApiKey, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  /** Path of the song when the library already has it. */
+  async findOwned(artist: string, title: string): Promise<string | null> {
+    const artists = (await this.call('artist')).filter((row: any) => sameName(row.artistName, artist));
+    for (const { id } of artists) {
+      const path = await this.trackPath(await this.call(`track?artistId=${id}`), title);
+      if (path) return path;
+    }
+    return null;
+  }
+
+  async albumTrackPath(albumId: number, title: string): Promise<string | null> {
+    return this.trackPath(await this.call(`track?albumId=${albumId}`), title);
+  }
+
+  private async trackPath(tracks: any[], title: string): Promise<string | null> {
+    const track = tracks.find((row) => row.hasFile && sameName(row.title, title));
+    return track ? (await this.call(`trackfile/${track.trackFileId}`)).path : null;
+  }
+
+  /**
+   * Makes sure Lidarr knows the album and starts a search. Returns null when part of the album is
+   * already there: searching could then replace files that somebody owns, which must never happen.
+   */
+  async requestAlbum(releaseGroupId: string): Promise<{ albumId: number; commandId: number } | null> {
+    let album = (await this.call(`album?foreignAlbumId=${releaseGroupId}`))[0];
+    if (!album) {
+      const found = (await this.call(`album/lookup?term=${encodeURIComponent(`lidarr:${releaseGroupId}`)}`))[0];
+      if (!found) return null;
+      const root = (await this.call('rootfolder'))[0];
+      if (!root) throw new Error('Lidarr has no root folder');
+      album = await this.call('album', 'POST', {
+        ...found,
+        monitored: true,
+        addOptions: { addType: 'manual', searchForNewAlbum: false },
+        artist: {
+          ...found.artist,
+          qualityProfileId: this.config.qualityProfileId ?? root.defaultQualityProfileId,
+          metadataProfileId: root.defaultMetadataProfileId,
+          rootFolderPath: root.path,
+          monitored: true,
+          monitorNewItems: 'none',
+          addOptions: { monitor: 'none', searchForMissingAlbums: false },
+        },
+      });
+    } else {
+      if ((album.statistics?.trackFileCount ?? 0) > 0) return null;
+      await this.setMonitored(album.id, true);
+    }
+    const command = await this.call('command', 'POST', { name: 'AlbumSearch', albumIds: [album.id] });
+    return { albumId: album.id, commandId: command.id };
+  }
+
+  /** Unmonitored albums are never upgraded or replaced later. */
+  async setMonitored(albumId: number, monitored: boolean): Promise<void> {
+    await this.call('album/monitor', 'PUT', { albumIds: [albumId], monitored });
+  }
+
+  async searchFinished(commandId: number): Promise<boolean> {
+    try {
+      return !['queued', 'started'].includes((await this.call(`command/${commandId}`)).status);
+    } catch {
+      return true; // Lidarr forgets old commands
+    }
+  }
+
+  /** Download progress in percent, or null when nothing is downloading for this album. */
+  async progress(albumId: number): Promise<number | null> {
+    const { records } = await this.call('queue?page=1&pageSize=500&includeAlbum=false');
+    const rows = records.filter((row: any) => row.albumId === albumId);
+    if (!rows.length) return null;
+    const size = Math.max(...rows.map((row: any) => row.size || 0));
+    const left = Math.max(...rows.map((row: any) => row.sizeleft || 0));
+    return size ? Math.round((1 - left / size) * 100) : 0;
+  }
+}
+
+export class Nightingale {
+  constructor(private readonly config: WishesConfig) {}
+
+  private call(command: string, body: unknown = {}): Promise<any> {
+    return request(`${this.config.nightingaleUrl}/api/cmd/${command}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async scan(): Promise<void> {
+    await this.call('trigger_scan');
+  }
+
+  /** `relativePath` is the song's path inside the shared songs folder. */
+  async findSong(relativePath: string, title: string): Promise<{ hash: string; sourceId: string | null; ready: boolean } | null> {
+    const result = await this.call('load_songs', { params: { search: title, filters: {}, skip: 0, take: 200 } });
+    const song = result.processed.find((row: any) => String(row.path).endsWith(`/${relativePath}`));
+    return song ? { hash: song.file_hash, sourceId: song.source_id ?? null, ready: song.is_analyzed === true } : null;
+  }
+
+  async analyze(hash: string): Promise<void> {
+    await this.call('enqueue', { target: { kind: 'hashes', hashes: [hash] } });
+  }
+
+  /** The analysis queue entry: 'Queued', { Analyzing: percent }, { Failed: reason }, or undefined. */
+  async analysis(hash: string): Promise<unknown> {
+    return (await this.call('load_analysis_queue')).entries[hash];
+  }
+
+  async addToPlaybackQueue(hash: string, sourceId: string | null): Promise<void> {
+    await this.call('add_playback_queue_entry', { fileHash: hash, sourceId, tempo: 1, keyOffset: 0 });
+  }
+}

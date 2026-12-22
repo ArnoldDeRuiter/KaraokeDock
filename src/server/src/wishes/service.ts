@@ -1,0 +1,211 @@
+import { copyFile, mkdir, rename, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { query } from '../db.js';
+import { logger } from '../logger.js';
+import { findReleaseGroups, Lidarr, Nightingale } from './clients.js';
+import { getWishesConfig, type WishesConfig } from './config.js';
+import { normalize, safeSegment } from './match.js';
+
+// new -> searching -> downloading -> preparing -> ready, or failed from any step
+export type WishStatus = 'new' | 'searching' | 'downloading' | 'preparing' | 'ready' | 'failed';
+
+export interface Wish {
+  id: number;
+  artist: string;
+  title: string;
+  requested_by: string | null;
+  singer_id: string | null;
+  status: WishStatus;
+  detail: string | null;
+  /** Release groups still to try when the current one cannot be found. */
+  candidates: string[];
+  album_id: number | null;
+  command_id: number | null;
+  song_path: string | null;
+  song_hash: string | null;
+  step_started_at: Date;
+}
+
+type Changes = Partial<Pick<Wish, 'status' | 'detail' | 'candidates' | 'album_id' | 'command_id' | 'song_path' | 'song_hash'>>;
+
+const INTERVAL_MS = 15_000;
+const MINUTE = 60_000;
+// A finished search has this long to show up in the download queue before the next album is tried.
+const GRAB_GRACE_MS = 2 * MINUTE;
+const LIMITS_MS = { searching: 30 * MINUTE, downloading: 12 * 60 * MINUTE, preparing: 3 * 60 * MINUTE };
+const NOT_FOUND = 'Could not find this song';
+
+export class WishProcessor {
+  constructor(
+    private readonly config: WishesConfig,
+    private readonly lidarr = new Lidarr(config),
+    private readonly nightingale = new Nightingale(config),
+    private readonly releaseGroups = findReleaseGroups,
+  ) {}
+
+  /** One step for one wish; returns what changed. */
+  async step(wish: Wish, now = Date.now()): Promise<Changes> {
+    const age = now - new Date(wish.step_started_at).getTime();
+    switch (wish.status) {
+      case 'new': {
+        const owned = await this.lidarr.findOwned(wish.artist, wish.title);
+        if (owned) return this.handOver(wish, owned);
+        return this.tryNext(await this.releaseGroups(wish.artist, wish.title));
+      }
+      case 'searching':
+      case 'downloading': {
+        const albumId = wish.album_id!;
+        const file = await this.lidarr.albumTrackPath(albumId, wish.title);
+        if (file) {
+          await this.lidarr.setMonitored(albumId, false);
+          return this.handOver(wish, file);
+        }
+        const progress = await this.lidarr.progress(albumId);
+        if (progress !== null && age < LIMITS_MS.downloading) return { status: 'downloading', detail: `${progress}%` };
+        // Gone from the queue: imported a moment ago, or failed and searched again. Give it the same
+        // time as a new search before trying another album.
+        if (progress === null && wish.status === 'downloading') return { status: 'searching', detail: null };
+        if (progress === null && (age < GRAB_GRACE_MS
+          || (age < LIMITS_MS.searching && !(await this.lidarr.searchFinished(wish.command_id!))))) return {};
+        await this.lidarr.setMonitored(albumId, false);
+        return this.tryNext(wish.candidates);
+      }
+      case 'preparing':
+        return this.prepare(wish, age);
+      default:
+        return {};
+    }
+  }
+
+  private async tryNext(candidates: string[]): Promise<Changes> {
+    const rest = [...candidates];
+    while (rest.length) {
+      const requested = await this.lidarr.requestAlbum(rest.shift()!);
+      if (requested) {
+        return {
+          status: 'searching', detail: null, candidates: rest,
+          album_id: requested.albumId, command_id: requested.commandId,
+        };
+      }
+    }
+    return { status: 'failed', detail: NOT_FOUND, candidates: [] };
+  }
+
+  private async handOver(wish: Wish, source: string): Promise<Changes> {
+    const artist = safeSegment(wish.artist);
+    const relative = path.join(artist, `${artist} - ${safeSegment(wish.title)}${path.extname(source).toLowerCase()}`);
+    const target = path.join(this.config.songsDir, relative);
+    if (!(await stat(target).catch(() => null))) {
+      await mkdir(path.dirname(target), { recursive: true });
+      const partial = path.join(this.config.songsDir, `.wish-${wish.id}.partial`);
+      try {
+        await copyFile(source, partial);
+        await rename(partial, target);
+      } finally {
+        await rm(partial, { force: true });
+      }
+    }
+    await this.nightingale.scan();
+    return { status: 'preparing', detail: null, song_path: relative, song_hash: null };
+  }
+
+  private async prepare(wish: Wish, age: number): Promise<Changes> {
+    if (age > LIMITS_MS.preparing) return { status: 'failed', detail: 'Preparing took too long' };
+    const song = await this.nightingale.findSong(wish.song_path!, wish.title);
+    if (!song) {
+      if (age > 10 * MINUTE) return { status: 'failed', detail: 'Nightingale does not see the song' };
+      if (age > MINUTE) await this.nightingale.scan();
+      return {};
+    }
+    if (song.ready) {
+      await this.nightingale.addToPlaybackQueue(song.hash, song.sourceId);
+      return { status: 'ready', detail: null, song_hash: song.hash };
+    }
+    const state = await this.nightingale.analysis(song.hash);
+    if (state && typeof state === 'object' && 'Failed' in state) {
+      // A failure from before this wish gets one new try.
+      if (wish.song_hash) return { status: 'failed', detail: 'Preparing failed' };
+      await this.nightingale.analyze(song.hash);
+      return { song_hash: song.hash };
+    }
+    if (state === undefined) await this.nightingale.analyze(song.hash);
+    const percent = state && typeof state === 'object' && 'Analyzing' in state ? `${state.Analyzing}%` : null;
+    return { detail: percent, song_hash: song.hash };
+  }
+}
+
+async function save(wish: Wish, changes: Changes): Promise<boolean> {
+  const changed = Object.entries(changes)
+    .filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(wish[key as keyof Changes]));
+  if (!changed.length) return false;
+  const values = changed.map(([key, value]) => (key === 'candidates' ? JSON.stringify(value) : value));
+  // Keys come from the Changes type, never from a request.
+  const sets = changed.map(([key], index) => `${key} = $${index + 2}`);
+  if (changed.some(([key]) => key === 'status' || key === 'album_id')) sets.push('step_started_at = now()');
+  await query(`UPDATE song_wishes SET ${sets.join(', ')}, updated_at = now() WHERE id = $1`, [wish.id, ...values]);
+  return true;
+}
+
+export function startWishes(onChange: () => void): void {
+  const config = getWishesConfig();
+  if (!config) return;
+  const processor = new WishProcessor(config);
+  const run = async () => {
+    try {
+      const open = await query<Wish>(
+        `SELECT * FROM song_wishes WHERE status NOT IN ('ready', 'failed') ORDER BY id`,
+      );
+      for (const wish of open.rows) {
+        try {
+          if (await save(wish, await processor.step(wish))) onChange();
+        } catch (error) {
+          // Usually a service that is restarting: the next pass tries again, up to a day.
+          logger.warn(`[wishes] "${wish.artist} - ${wish.title}" (${wish.status}):`, error);
+          if (Date.now() - new Date(wish.step_started_at).getTime() > 24 * 60 * MINUTE) {
+            await save(wish, { status: 'failed', detail: 'Something went wrong' });
+            onChange();
+          }
+        }
+      }
+    } catch (error) {
+      logger.warn('[wishes] could not read the wishes:', error);
+    }
+    setTimeout(run, INTERVAL_MS).unref();
+  };
+  logger.info('[wishes] song requests through Lidarr are on');
+  void run();
+}
+
+const LIST = `SELECT id, artist, title, requested_by, status, detail, created_at FROM song_wishes`;
+
+export async function listWishes() {
+  return (await query(
+    `${LIST} WHERE status NOT IN ('ready', 'failed') OR updated_at > now() - interval '1 day' ORDER BY id DESC LIMIT 50`,
+  )).rows;
+}
+
+export async function addWish(
+  config: WishesConfig, artist: string, title: string, singer: { id: bigint; display_name: string },
+): Promise<{ status: number; body: unknown }> {
+  const songKey = `${normalize(artist)}|${normalize(title)}`;
+  const open = await query<{ total: number; own: number; same: number }>(
+    `SELECT count(*)::int AS total,
+            (count(*) FILTER (WHERE singer_id = $1))::int AS own,
+            (count(*) FILTER (WHERE song_key = $2))::int AS same
+       FROM song_wishes WHERE status NOT IN ('ready', 'failed')`,
+    [String(singer.id), songKey],
+  );
+  const { total, own, same } = open.rows[0];
+  if (same) return { status: 409, body: { error: 'This song is already requested' } };
+  if (own >= config.maxOpenPerSinger) {
+    return { status: 429, body: { error: `You can have ${config.maxOpenPerSinger} songs on the way at a time` } };
+  }
+  if (total >= config.maxOpen) return { status: 429, body: { error: 'Too many songs on the way, try again later' } };
+  const added = await query(
+    `INSERT INTO song_wishes (artist, title, song_key, requested_by, singer_id) VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (song_key) WHERE status NOT IN ('ready', 'failed') DO NOTHING RETURNING id, artist, title, status`,
+    [artist, title, songKey, singer.display_name, String(singer.id)],
+  );
+  if (!added.rows[0]) return { status: 409, body: { error: 'This song is already requested' } };
+  return { status: 201, body: added.rows[0] };
+}
