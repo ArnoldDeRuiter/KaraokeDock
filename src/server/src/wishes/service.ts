@@ -2,7 +2,7 @@ import { copyFile, mkdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { query } from '../db.js';
 import { logger } from '../logger.js';
-import { findReleaseGroups, Lidarr, Nightingale } from './clients.js';
+import { type FailedImport, findReleaseGroups, Lidarr, Nightingale } from './clients.js';
 import { getWishesConfig, type WishesConfig } from './config.js';
 import { normalize, safeSegment } from './match.js';
 
@@ -23,16 +23,20 @@ export interface Wish {
   command_id: number | null;
   song_path: string | null;
   song_hash: string | null;
+  /** Downloads of the current album that Lidarr could not import. */
+  bad_copies: number;
+  created_at: Date;
   step_started_at: Date;
 }
 
-type Changes = Partial<Pick<Wish, 'status' | 'detail' | 'candidates' | 'album_id' | 'command_id' | 'song_path' | 'song_hash'>>;
+type Changes = Partial<Pick<Wish, 'status' | 'detail' | 'candidates' | 'album_id' | 'command_id' | 'song_path' | 'song_hash' | 'bad_copies'>>;
 
 const INTERVAL_MS = 15_000;
 const MINUTE = 60_000;
 // A finished search has this long to show up in the download queue before the next album is tried.
 const GRAB_GRACE_MS = 2 * MINUTE;
 const LIMITS_MS = { searching: 30 * MINUTE, downloading: 12 * 60 * MINUTE, preparing: 3 * 60 * MINUTE };
+const MAX_BAD_COPIES = 3;
 const NOT_FOUND = 'Could not find this song';
 
 export class WishProcessor {
@@ -65,6 +69,8 @@ export class WishProcessor {
           return this.handOver(wish, file);
         }
         const progress = await this.lidarr.progress(albumId);
+        const failed = progress === 100 ? await this.lidarr.failedImport(albumId) : null;
+        if (failed) return this.replaceBadCopy(wish, failed);
         if (progress !== null && age < LIMITS_MS.downloading) {
           const detail = progress < 100 ? `${progress}%` : (await this.lidarr.scanStatus()) ?? 'Downloaded, being added';
           return { status: 'downloading', detail };
@@ -102,6 +108,23 @@ export class WishProcessor {
     return this.lidarr.rescanArtist(artist, async (folder) => (await stat(folder).catch(() => null)) !== null);
   }
 
+  private async replaceBadCopy(wish: Wish, failed: FailedImport): Promise<Changes> {
+    const albumId = wish.album_id!;
+    const badCopies = wish.bad_copies + 1;
+    // Only a download this wish started is deleted, and never one that holds other albums too.
+    if (!failed.shared && failed.added >= new Date(wish.created_at)) {
+      const commandId = await this.lidarr.replaceDownload(albumId, failed.queueId);
+      if (commandId !== null && badCopies < MAX_BAD_COPIES) {
+        return {
+          status: 'searching', detail: 'That copy did not work, looking for another one',
+          command_id: commandId, bad_copies: badCopies,
+        };
+      }
+    }
+    await this.lidarr.setMonitored(albumId, false);
+    return this.tryNext(wish.candidates);
+  }
+
   private async tryNext(candidates: string[]): Promise<Changes> {
     const rest = [...candidates];
     while (rest.length) {
@@ -109,7 +132,7 @@ export class WishProcessor {
       if (requested) {
         return {
           status: 'searching', detail: null, candidates: rest,
-          album_id: requested.albumId, command_id: requested.commandId,
+          album_id: requested.albumId, command_id: requested.commandId, bad_copies: 0,
         };
       }
     }
@@ -166,7 +189,7 @@ async function save(wish: Wish, changes: Changes): Promise<boolean> {
   const values = changed.map(([key, value]) => (key === 'candidates' ? JSON.stringify(value) : value));
   // Keys come from the Changes type, never from a request.
   const sets = changed.map(([key], index) => `${key} = $${index + 2}`);
-  if (changed.some(([key]) => key === 'status' || key === 'album_id')) sets.push('step_started_at = now()');
+  if (changed.some(([key]) => ['status', 'album_id', 'command_id'].includes(key))) sets.push('step_started_at = now()');
   await query(`UPDATE song_wishes SET ${sets.join(', ')}, updated_at = now() WHERE id = $1`, [wish.id, ...values]);
   return true;
 }
@@ -233,7 +256,7 @@ export async function checkWish(config: WishesConfig, id: number): Promise<{ sta
     const commandId = await processor.rescanArtist(wish.artist);
     const reopened = await query(
       `UPDATE song_wishes SET status = 'new', detail = NULL, candidates = '[]', album_id = NULL, command_id = $2,
-              song_path = NULL, song_hash = NULL, updated_at = now(), step_started_at = now()
+              song_path = NULL, song_hash = NULL, bad_copies = 0, updated_at = now(), step_started_at = now()
         WHERE id = $1 AND status = 'failed'
           AND NOT EXISTS (SELECT 1 FROM song_wishes o WHERE o.song_key = song_wishes.song_key AND o.status NOT IN ('ready', 'failed'))
           AND (SELECT count(*) FROM song_wishes o WHERE o.status NOT IN ('ready', 'failed')) < $3

@@ -69,6 +69,13 @@ export async function findReleaseGroups(artist: string, title: string): Promise<
     .map(([id]) => id);
 }
 
+export interface FailedImport {
+  queueId: number;
+  added: Date;
+  /** The same download also holds other albums. */
+  shared: boolean;
+}
+
 export class Lidarr {
   constructor(private readonly config: WishesConfig) {}
 
@@ -193,6 +200,26 @@ export class Lidarr {
     const size = Math.max(...rows.map((row: any) => row.size || 0));
     const left = Math.max(...rows.map((row: any) => row.sizeleft || 0));
     return size ? Math.round((1 - left / size) * 100) : 0;
+  }
+
+  /** A finished download for this album that Lidarr could not import, such as a whole album in one file. */
+  async failedImport(albumId: number): Promise<FailedImport | null> {
+    const { records } = await this.call('queue?page=1&pageSize=500&includeAlbum=false');
+    const row = records.find((item: any) => item.albumId === albumId
+      && ['importFailed', 'importBlocked'].includes(item.trackedDownloadState));
+    if (!row) return null;
+    const shared = records.some((item: any) => item.downloadId === row.downloadId && item.albumId !== albumId);
+    return { queueId: row.id, added: new Date(row.added), shared };
+  }
+
+  /**
+   * Deletes a download that cannot be imported, blocks that release and searches again. Returns null
+   * when part of the album was imported: another copy could then replace those files.
+   */
+  async replaceDownload(albumId: number, queueId: number): Promise<number | null> {
+    await this.call(`queue/${queueId}?removeFromClient=true&blocklist=true&skipRedownload=true`, 'DELETE');
+    if (((await this.call(`album/${albumId}`)).statistics?.trackFileCount ?? 0) > 0) return null;
+    return (await this.call('command', 'POST', { name: 'AlbumSearch', albumIds: [albumId] })).id;
   }
 }
 

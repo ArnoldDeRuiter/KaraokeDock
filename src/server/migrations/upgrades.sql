@@ -382,5 +382,7 @@ CREATE TABLE IF NOT EXISTS song_wishes (
   step_started_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+ALTER TABLE song_wishes ADD COLUMN IF NOT EXISTS bad_copies INT NOT NULL DEFAULT 0;
+
 CREATE UNIQUE INDEX IF NOT EXISTS song_wishes_open_song ON song_wishes (song_key)
   WHERE status NOT IN ('ready', 'failed');
