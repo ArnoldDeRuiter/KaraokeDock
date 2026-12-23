@@ -168,7 +168,7 @@ export class WishProcessor {
 
   private async prepare(wish: Wish, age: number): Promise<Changes> {
     if (age > LIMITS_MS.preparing) return { status: 'failed', detail: 'Preparing took too long' };
-    const song = await this.nightingale.findSong(wish.song_path!, wish.title);
+    const song = await this.nightingale.findSong(wish.song_path!);
     if (!song) {
       if (age > 10 * MINUTE) return { status: 'failed', detail: 'Nightingale does not see the song' };
       if (age > MINUTE) await this.nightingale.scan();

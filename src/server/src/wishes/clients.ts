@@ -269,11 +269,18 @@ export class Nightingale {
     await this.call('trigger_scan');
   }
 
-  /** `relativePath` is the song's path inside the shared songs folder. */
-  async findSong(relativePath: string, title: string): Promise<{ hash: string; sourceId: string | null; ready: boolean } | null> {
-    const result = await this.call('load_songs', { params: { search: title, filters: {}, skip: 0, take: 200 } });
-    const song = result.processed.find((row: any) => String(row.path).endsWith(`/${relativePath}`));
-    return song ? { hash: song.file_hash, sourceId: song.source_id ?? null, ready: song.is_analyzed === true } : null;
+  /**
+   * `relativePath` is the song's path inside the shared songs folder. Goes through the whole list, because
+   * searching for a title misses files with other tags or without characters such as "?".
+   */
+  async findSong(relativePath: string): Promise<{ hash: string; sourceId: string | null; ready: boolean } | null> {
+    const take = 200;
+    for (let skip = 0; ; skip += take) {
+      const { processed } = await this.call('load_songs', { params: { search: '', filters: {}, skip, take } });
+      const song = processed.find((row: any) => String(row.path).endsWith(`/${relativePath}`));
+      if (song) return { hash: song.file_hash, sourceId: song.source_id ?? null, ready: song.is_analyzed === true };
+      if (processed.length < take) return null;
+    }
   }
 
   async analyze(hash: string): Promise<void> {
