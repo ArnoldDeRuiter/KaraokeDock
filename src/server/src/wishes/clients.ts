@@ -110,8 +110,9 @@ export class Lidarr {
   /**
    * Makes sure Lidarr knows the album and starts a search. Returns null when part of the album is
    * already there: searching could then replace files that somebody owns, which must never happen.
+   * Also null when no release of the album has the song itself, only a remix or live version of it.
    */
-  async requestAlbum(releaseGroupId: string): Promise<{ albumId: number; commandId: number } | null> {
+  async requestAlbum(releaseGroupId: string, title: string): Promise<{ albumId: number; commandId: number } | null> {
     let album = (await this.call(`album?foreignAlbumId=${releaseGroupId}`))[0];
     if (!album) {
       const found = (await this.call(`album/lookup?term=${encodeURIComponent(`lidarr:${releaseGroupId}`)}`))[0];
@@ -135,10 +136,22 @@ export class Lidarr {
       await this.waitForRefresh(album.artistId);
     } else {
       if ((album.statistics?.trackFileCount ?? 0) > 0) return null;
-      await this.setMonitored(album.id, true);
     }
+    const holdsSong = await this.holdsSong(album.id, title);
+    await this.setMonitored(album.id, holdsSong);
+    if (!holdsSong) return null;
     const command = await this.call('command', 'POST', { name: 'AlbumSearch', albumIds: [album.id] });
     return { albumId: album.id, commandId: command.id };
+  }
+
+  private async holdsSong(albumId: number, title: string): Promise<boolean> {
+    const { releases } = await this.call(`album/${albumId}`);
+    // The selected release first: it nearly always settles it.
+    for (const { id } of [...releases].sort((a: any, b: any) => Number(b.monitored) - Number(a.monitored))) {
+      const tracks = await this.call(`track?albumReleaseId=${id}`);
+      if (tracks.some((track: any) => sameName(track.title, title))) return true;
+    }
+    return false;
   }
 
   /** Lidarr loads a new artist's albums after adding it; a search before that rejects every release. */

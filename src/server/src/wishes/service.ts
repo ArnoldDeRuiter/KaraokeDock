@@ -1,10 +1,11 @@
-import { copyFile, mkdir, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { query } from '../db.js';
 import { logger } from '../logger.js';
 import { type FailedImport, findReleaseGroups, Lidarr, Nightingale } from './clients.js';
 import { getWishesConfig, type WishesConfig } from './config.js';
 import { normalize, safeSegment } from './match.js';
+import { copyTagged } from './tags.js';
 
 // new -> searching -> downloading -> preparing -> ready, or failed from any step
 export type WishStatus = 'new' | 'searching' | 'downloading' | 'preparing' | 'ready' | 'failed';
@@ -58,7 +59,7 @@ export class WishProcessor {
         }
         const owned = await this.lidarr.findOwned(wish.artist, wish.title);
         if (owned) return this.handOver(wish, owned);
-        return this.tryNext(await this.releaseGroups(wish.artist, wish.title));
+        return this.tryNext(wish, await this.releaseGroups(wish.artist, wish.title));
       }
       case 'searching':
       case 'downloading': {
@@ -81,7 +82,7 @@ export class WishProcessor {
         if (progress === null && (age < GRAB_GRACE_MS
           || (age < LIMITS_MS.searching && !(await this.lidarr.searchFinished(wish.command_id!))))) return {};
         await this.lidarr.setMonitored(albumId, false);
-        return this.tryNext(wish.candidates);
+        return this.tryNext(wish, wish.candidates);
       }
       case 'preparing':
         return this.prepare(wish, age);
@@ -131,13 +132,13 @@ export class WishProcessor {
       }
     }
     await this.lidarr.setMonitored(albumId, false);
-    return this.tryNext(wish.candidates);
+    return this.tryNext(wish, wish.candidates);
   }
 
-  private async tryNext(candidates: string[]): Promise<Changes> {
+  private async tryNext(wish: Wish, candidates: string[]): Promise<Changes> {
     const rest = [...candidates];
     while (rest.length) {
-      const requested = await this.lidarr.requestAlbum(rest.shift()!);
+      const requested = await this.lidarr.requestAlbum(rest.shift()!, wish.title);
       if (requested) {
         return {
           status: 'searching', detail: null, candidates: rest,
@@ -156,7 +157,7 @@ export class WishProcessor {
       await mkdir(path.dirname(target), { recursive: true });
       const partial = path.join(this.config.songsDir, `.wish-${wish.id}.partial`);
       try {
-        await copyFile(source, partial);
+        await copyTagged(source, partial, wish.artist, wish.title);
         await rename(partial, target);
       } finally {
         await rm(partial, { force: true });

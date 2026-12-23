@@ -19,6 +19,15 @@ export function sameName(a: string, b: string): boolean {
   return left !== '' && left === normalize(b);
 }
 
+/** The title without additions that lyrics sites do not use, such as "(2016 Remaster)" or "(feat. X)". */
+export function songTitle(title: string): string {
+  return title
+    .replace(/\s*[([](feat|ft|featuring)\b[^)\]]*[)\]]/gi, '')
+    .replace(/\s*[([][^)\]]*\bremaster(ed)?\b[^)\]]*[)\]]/gi, '')
+    .replace(/\s-\s[^-]*\bremaster(ed)?\b.*$/i, '')
+    .trim() || title;
+}
+
 /** Pairs downloaded files with album tracks by title tag or file name ("03 - Artist - Title.flac"). */
 export function matchFiles<
   F extends { path: string; audioTags?: { title?: string | null } | null }, T extends { title: string },
