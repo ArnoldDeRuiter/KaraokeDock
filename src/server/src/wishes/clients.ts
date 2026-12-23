@@ -1,5 +1,5 @@
 import type { WishesConfig } from './config.js';
-import { sameName } from './match.js';
+import { matchFiles, sameName } from './match.js';
 
 const USER_AGENT = 'KaraokeDock (https://github.com/haggardj2/KaraokeDock)';
 
@@ -71,6 +71,7 @@ export async function findReleaseGroups(artist: string, title: string): Promise<
 
 export interface FailedImport {
   queueId: number;
+  downloadId: string;
   added: Date;
   /** The same download also holds other albums. */
   shared: boolean;
@@ -209,7 +210,37 @@ export class Lidarr {
       && ['importFailed', 'importBlocked'].includes(item.trackedDownloadState));
     if (!row) return null;
     const shared = records.some((item: any) => item.downloadId === row.downloadId && item.albumId !== albumId);
-    return { queueId: row.id, added: new Date(row.added), shared };
+    return { queueId: row.id, downloadId: row.downloadId, added: new Date(row.added), shared };
+  }
+
+  /**
+   * Imports a download that Lidarr refused, usually over poor tags, when the song is in it: every file
+   * whose name matches a missing track of the album. Existing files are never replaced.
+   */
+  async importSong(albumId: number, title: string, artist: string, downloadId: string): Promise<'absent' | 'busy' | 'done'> {
+    const files: any[] = await this.call(
+      `manualimport?downloadId=${encodeURIComponent(downloadId)}&filterExistingFiles=false&replaceExistingFiles=false`,
+    );
+    const tracks: any[] = (await this.call(`track?albumId=${albumId}`)).filter((track: any) => !track.hasFile);
+    const matches = matchFiles(files, tracks, artist);
+    if (!matches.some(({ track }) => sameName(track.title, title))) return 'absent';
+    const album = await this.call(`album/${albumId}`);
+    const release = album.releases.find((row: any) => row.monitored);
+    if (!release) return 'absent';
+    const command = await this.call('command', 'POST', {
+      name: 'ManualImport',
+      importMode: 'auto',
+      replaceExistingFiles: false,
+      files: matches.map(({ file, track }) => ({
+        path: file.path, artistId: album.artistId, albumId, albumReleaseId: release.id, trackIds: [track.id],
+        quality: file.quality, indexerFlags: file.indexerFlags ?? 0, downloadId, disableReleaseSwitching: false,
+      })),
+    });
+    for (let i = 0; i < 40; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (await this.searchFinished(command.id)) return 'done';
+    }
+    return 'busy';
   }
 
   /**

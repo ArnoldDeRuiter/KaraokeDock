@@ -113,6 +113,15 @@ export class WishProcessor {
     const badCopies = wish.bad_copies + 1;
     // Only a download this wish started is deleted, and never one that holds other albums too.
     if (!failed.shared && failed.added >= new Date(wish.created_at)) {
+      const scan = await this.lidarr.scanStatus();
+      if (scan) return { status: 'downloading', detail: scan };
+      const result = await this.lidarr.importSong(albumId, wish.title, wish.artist, failed.downloadId);
+      if (result === 'busy') return { status: 'downloading', detail: 'Downloaded, being added' };
+      const file = result === 'done' ? await this.lidarr.albumTrackPath(albumId, wish.title) : null;
+      if (file) {
+        await this.lidarr.setMonitored(albumId, false);
+        return this.handOver(wish, file);
+      }
       const commandId = await this.lidarr.replaceDownload(albumId, failed.queueId);
       if (commandId !== null && badCopies < MAX_BAD_COPIES) {
         return {

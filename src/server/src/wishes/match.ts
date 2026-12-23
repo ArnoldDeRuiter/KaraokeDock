@@ -19,6 +19,26 @@ export function sameName(a: string, b: string): boolean {
   return left !== '' && left === normalize(b);
 }
 
+/** Pairs downloaded files with album tracks by title tag or file name ("03 - Artist - Title.flac"). */
+export function matchFiles<
+  F extends { path: string; audioTags?: { title?: string | null } | null }, T extends { title: string },
+>(files: F[], tracks: T[], artist: string): { file: F; track: T }[] {
+  const free = new Set(tracks);
+  const matches: { file: F; track: T }[] = [];
+  for (const file of files) {
+    const name = file.path.split('/').pop()!.replace(/\.[^.]+$/, '').replace(/_/g, ' ');
+    const bare = name.replace(/^\d+[\s.-]+/, '');
+    const parts = bare.split(/\s+-\s+/);
+    const names = [file.audioTags?.title ?? '', name, bare];
+    if (parts.length > 1 && sameName(parts[0], artist)) names.push(parts.slice(1).join(' - '));
+    const track = [...free].find((row) => names.some((value) => sameName(value, row.title)));
+    if (!track) continue;
+    free.delete(track);
+    matches.push({ file, track });
+  }
+  return matches;
+}
+
 /** One path segment that is safe on Linux and over SMB. */
 export function safeSegment(value: string): string {
   const cleaned = value
