@@ -1,4 +1,14 @@
-/** Comparable form of an artist or title: no accents, punctuation, "feat." or version suffixes. */
+// "(Radio Edit)" or "(2011 Remaster)" is the same recording to sing along with; "(piano version)" is not.
+const SAME_WORDS = /^(the|album|single|original|radio|main|lp|us|uk|full|length|digital|digitally|remaster(ed)?|mono|stereo|mix|version|edit|\d+)$/;
+const OTHER_WORDS = /\b(live|piano|acoustic|remix|demo|karaoke|instrumental|orchestral)\b/;
+
+function sameRecording(addition: string): boolean {
+  const words = addition.match(/[\p{L}\p{N}]+/gu) ?? [];
+  if (!words.some((word) => /^(remaster(ed)?|version|edit|mono|stereo)$/.test(word))) return false;
+  return /\bremaster(ed)?\b/.test(addition) ? !OTHER_WORDS.test(addition) : words.every((word) => SAME_WORDS.test(word));
+}
+
+/** Comparable form of an artist or title: no accents, punctuation, "feat." or remaster and edit suffixes. */
 export function normalize(value: string): string {
   return value
     .normalize('NFKD')
@@ -6,8 +16,8 @@ export function normalize(value: string): string {
     .toLowerCase()
     .replace(/&/g, ' and ')
     .replace(/\s[([]?(feat|ft|featuring)\.?\s.*$/, '')
-    .replace(/\s*[([][^)\]]*\b(remaster(ed)?|version|edit|mono|stereo)\b[^)\]]*[)\]]/g, '')
-    .replace(/\s-\s.*\b(remaster(ed)?|version|edit|mono|stereo)\b.*$/, '')
+    .replace(/\s*[([]([^)\]]*)[)\]]/g, (all, addition) => (sameRecording(addition) ? '' : all))
+    .replace(/\s-\s([^-]*)$/, (all, addition) => (sameRecording(addition) ? '' : all))
     .replace(/['’`´.]/g, '')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .replace(/^the /, '')
