@@ -24,6 +24,16 @@ export function normalize(value: string): string {
     .trim();
 }
 
+/** The words of a lyric line, without case, accents and punctuation. */
+export function words(value: string): string[] {
+  return value.normalize('NFKD').replace(/[\p{M}'’`´]/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+export function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
 export function sameName(a: string, b: string): boolean {
   const left = normalize(a);
   return left !== '' && left === normalize(b);

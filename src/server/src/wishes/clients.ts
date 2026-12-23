@@ -1,4 +1,5 @@
 import type { WishesConfig } from './config.js';
+import { fitTimedLyrics } from './lyrics.js';
 import { matchFiles, sameName } from './match.js';
 
 const USER_AGENT = 'KaraokeDock (https://github.com/haggardj2/KaraokeDock)';
@@ -287,13 +288,39 @@ export class Nightingale {
    * searching for a title misses files with other tags or without characters such as "?".
    */
   async findSong(relativePath: string): Promise<{ hash: string; sourceId: string | null; ready: boolean } | null> {
+    const song = (await this.songs()).find((row) => String(row.path).endsWith(`/${relativePath}`));
+    return song ? { hash: song.file_hash, sourceId: song.source_id ?? null, ready: song.is_analyzed === true } : null;
+  }
+
+  async songs(search = ''): Promise<any[]> {
     const take = 200;
-    for (let skip = 0; ; skip += take) {
-      const { processed } = await this.call('load_songs', { params: { search: '', filters: {}, skip, take } });
-      const song = processed.find((row: any) => String(row.path).endsWith(`/${relativePath}`));
-      if (song) return { hash: song.file_hash, sourceId: song.source_id ?? null, ready: song.is_analyzed === true };
-      if (processed.length < take) return null;
+    const songs: any[] = [];
+    for (;;) {
+      const { processed } = await this.call('load_songs', { params: { search, filters: {}, skip: songs.length, take } });
+      songs.push(...processed);
+      if (processed.length < take) return songs;
     }
+  }
+
+  /** Starts a new alignment on timed lyrics from LRCLIB. False when it has that already, or nothing fits. */
+  async timeLyrics(fileHash: string): Promise<boolean> {
+    if (await this.hasTimedLyrics(fileHash)) return false;
+    const transcript = await this.call('load_transcript', { fileHash });
+    if (transcript?.source !== 'lyrics') return false;
+    const found: any[] = await this.call('search_lrclib_lyrics', { fileHash });
+    const lrcText = fitTimedLyrics(transcript.segments, found.map((row) => row.synced_lyrics).filter(Boolean));
+    if (!lrcText) return false;
+    await this.call('align_lrc_lyrics', { fileHash, lrcText });
+    return true;
+  }
+
+  async hasTimedLyrics(fileHash: string): Promise<boolean> {
+    return Boolean((await this.call('load_lyrics', { fileHash }))?.windows);
+  }
+
+  /** Back to Nightingale's own timing. */
+  async dropTimedLyrics(hash: string): Promise<void> {
+    await this.call('reanalyze_transcript', { target: { kind: 'hashes', hashes: [hash] } });
   }
 
   async analyze(hash: string): Promise<void> {

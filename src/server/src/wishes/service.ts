@@ -26,11 +26,13 @@ export interface Wish {
   song_hash: string | null;
   /** Downloads of the current album that Lidarr could not import. */
   bad_copies: number;
+  /** Timed lyrics were tried; never more than once per wish. */
+  lyrics_timed: boolean;
   created_at: Date;
   step_started_at: Date;
 }
 
-type Changes = Partial<Pick<Wish, 'status' | 'detail' | 'candidates' | 'album_id' | 'command_id' | 'song_path' | 'song_hash' | 'bad_copies'>>;
+type Changes = Partial<Pick<Wish, 'status' | 'detail' | 'candidates' | 'album_id' | 'command_id' | 'song_path' | 'song_hash' | 'bad_copies' | 'lyrics_timed'>>;
 
 const INTERVAL_MS = 15_000;
 const MINUTE = 60_000;
@@ -109,6 +111,15 @@ export class WishProcessor {
     return this.lidarr.rescanArtist(artist, async (folder) => (await stat(folder).catch(() => null)) !== null);
   }
 
+  private async timeLyrics(wish: Wish, hash: string): Promise<boolean> {
+    try {
+      return await this.nightingale.timeLyrics(hash);
+    } catch (error) {
+      logger.warn(`[wishes] no timed lyrics for "${wish.artist} - ${wish.title}":`, error);
+      return false; // the song is fine without
+    }
+  }
+
   private async replaceBadCopy(wish: Wish, failed: FailedImport): Promise<Changes> {
     const albumId = wish.album_id!;
     const badCopies = wish.bad_copies + 1;
@@ -176,11 +187,18 @@ export class WishProcessor {
       return {};
     }
     if (song.ready) {
+      if (!wish.lyrics_timed && await this.timeLyrics(wish, song.hash)) {
+        return { detail: 'Timing the lyrics', song_hash: song.hash, lyrics_timed: true };
+      }
       await this.nightingale.addToPlaybackQueue(song.hash, song.sourceId);
       return { status: 'ready', detail: null, song_hash: song.hash };
     }
     const state = await this.nightingale.analysis(song.hash);
     if (state && typeof state === 'object' && 'Failed' in state) {
+      if (wish.lyrics_timed && await this.nightingale.hasTimedLyrics(song.hash)) {
+        await this.nightingale.dropTimedLyrics(song.hash);
+        return {};
+      }
       // A failure from before this wish gets one new try.
       if (wish.song_hash) return { status: 'failed', detail: 'Preparing failed' };
       await this.nightingale.analyze(song.hash);
@@ -266,7 +284,7 @@ export async function checkWish(config: WishesConfig, id: number): Promise<{ sta
     const commandId = await processor.rescanArtist(wish.artist);
     const reopened = await query(
       `UPDATE song_wishes SET status = 'new', detail = NULL, candidates = '[]', album_id = NULL, command_id = $2,
-              song_path = NULL, song_hash = NULL, bad_copies = 0, updated_at = now(), step_started_at = now()
+              song_path = NULL, song_hash = NULL, bad_copies = 0, lyrics_timed = FALSE, updated_at = now(), step_started_at = now()
         WHERE id = $1 AND status = 'failed'
           AND NOT EXISTS (SELECT 1 FROM song_wishes o WHERE o.song_key = song_wishes.song_key AND o.status NOT IN ('ready', 'failed'))
           AND (SELECT count(*) FROM song_wishes o WHERE o.status NOT IN ('ready', 'failed')) < $3
