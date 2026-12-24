@@ -1,5 +1,5 @@
 import type { WishesConfig } from './config.js';
-import { fitTimedLyrics, toLeadingLrc } from './lyrics.js';
+import { fitTimedLyrics } from './lyrics.js';
 import { matchFiles, sameName } from './match.js';
 
 const USER_AGENT = 'KaraokeDock (https://github.com/haggardj2/KaraokeDock)';
@@ -316,19 +316,6 @@ export class Nightingale {
 
   async hasTimedLyrics(fileHash: string): Promise<boolean> {
     return Boolean((await this.call('load_lyrics', { fileHash }))?.windows);
-  }
-
-  /**
-   * Moves the finished lyrics a little earlier, so singers are not behind. Nightingale then calls their
-   * source 'lrc', which keeps this from happening twice and leaves lyrics someone timed by hand alone.
-   */
-  async leadLyrics(fileHash: string): Promise<boolean> {
-    const transcript = await this.call('load_transcript', { fileHash });
-    if (transcript?.source !== 'lyrics' && transcript?.source !== 'generated') return false;
-    const lrcText = toLeadingLrc(transcript.segments);
-    if (!lrcText) return false;
-    await this.call('apply_timed_lyrics', { fileHash, lrcText });
-    return true;
   }
 
   /** Back to Nightingale's own timing. */

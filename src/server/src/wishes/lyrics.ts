@@ -1,13 +1,11 @@
 import { median, words } from './match.js';
 
-export interface Segment { text: string; start?: number; end?: number; words?: { word: string; start?: number | null }[] }
+export interface Segment { text: string; words?: { word: string; start?: number | null }[] }
 interface Line { start: number; text: string }
 
 const MIN_MATCHED = 0.8;
 // How far half of the lines may be from the shift that fits best, in seconds.
 const MAX_SPREAD = 0.4;
-// How much earlier than sung the words are shown, in seconds, on top of the player's own small lead.
-export const LYRICS_LEAD = 0.2;
 
 export function parseLrc(lrc: string): Line[] {
   const lines: Line[] = [];
@@ -75,36 +73,4 @@ export function fitTimedLyrics(heard: Segment[], candidates: string[]): string |
     if (spread <= MAX_SPREAD && (!best || spread < best.spread)) best = { spread, lrc: formatLrc(lines, shift) };
   }
   return best?.lrc ?? null;
-}
-
-/**
- * The transcript as Enhanced LRC (a time for every word), `lead` seconds earlier. Words never start before
- * the word in front of them. An empty line marks the end of a line that is followed by a pause.
- */
-export function toLeadingLrc(segments: Segment[], lead = LYRICS_LEAD): string | null {
-  const stamp = (seconds: number) => {
-    const ms = Math.max(0, Math.round((seconds - lead) * 1000));
-    const pad = (value: number, size = 2) => String(value).padStart(size, '0');
-    return `${pad(Math.floor(ms / 60_000))}:${pad(Math.floor(ms / 1000) % 60)}.${pad(ms % 1000, 3)}`;
-  };
-  const lines = segments.flatMap((segment) => {
-    const tokens: { text: string; start: number }[] = [];
-    for (const { word, start } of segment.words ?? []) {
-      const text = word.replace(/[<>\r\n]/g, ' ').trim();
-      if (!text) continue;
-      const previous = tokens.at(-1);
-      if (typeof start === 'number') tokens.push({ text, start: Math.max(start, previous?.start ?? 0) });
-      else if (previous) previous.text += ` ${text}`;
-      else if (typeof segment.start === 'number') tokens.push({ text, start: segment.start });
-      else return [];
-    }
-    return tokens.length ? [{ tokens, end: segment.end }] : [];
-  }).sort((a, b) => a.tokens[0].start - b.tokens[0].start);
-  // Better no change than lost lyrics.
-  if (!lines.length || lines.length < segments.filter(({ text }) => text.trim()).length) return null;
-  return lines.flatMap(({ tokens, end }, index) => {
-    const line = `[${stamp(tokens[0].start)}]${tokens.map(({ text, start }) => `<${stamp(start)}>${text}`).join(' ')}`;
-    const next = lines[index + 1]?.tokens[0].start ?? Infinity;
-    return typeof end === 'number' && end > tokens.at(-1)!.start && end < next ? [line, `[${stamp(end)}]`] : [line];
-  }).join('\n');
 }

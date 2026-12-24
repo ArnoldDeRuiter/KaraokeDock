@@ -190,11 +190,6 @@ export class WishProcessor {
       if (!wish.lyrics_timed && await this.timeLyrics(wish, song.hash)) {
         return { detail: 'Timing the lyrics', song_hash: song.hash, lyrics_timed: true };
       }
-      try {
-        await this.nightingale.leadLyrics(song.hash);
-      } catch (error) {
-        logger.warn(`[wishes] lyrics of "${wish.artist} - ${wish.title}" stay where they are:`, error);
-      }
       await this.nightingale.addToPlaybackQueue(song.hash, song.sourceId);
       return { status: 'ready', detail: null, song_hash: song.hash };
     }
