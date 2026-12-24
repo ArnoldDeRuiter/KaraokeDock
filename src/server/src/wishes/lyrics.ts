@@ -74,3 +74,27 @@ export function fitTimedLyrics(heard: Segment[], candidates: string[]): string |
   }
   return best?.lrc ?? null;
 }
+
+// Words that are common in one language and rare in the others here.
+const COMMON_WORDS: Record<string, string> = {
+  en: 'the and you my of to that it with your this for what are dont im be is was',
+  nl: 'ik je het een niet van dat voor zijn maar mijn jij wij naar ben heb wat geen nog',
+  de: 'ich du und nicht der das ist ein mich wir mir dich sie mit auf den wenn bist auch',
+  fr: 'je les des pas est dans pour une qui sur mon moi tout cest jai avec nous mais vous',
+  es: 'que el los y por una mi con para pero cuando yo muy como esta eres quiero las te',
+  it: 'che di il non un per sono mi ma gli della come piu questo sei io anche perche ti',
+  pt: 'que não nao você voce uma meu eu minha pra com mas seu quando tudo mais bem em sou',
+};
+
+/** The language of the lyrics when it is clearly one of the above, otherwise null. */
+export function guessLanguage(text: string): string | null {
+  const all = words(text);
+  if (all.length < 40) return null;
+  const [best, second] = Object.entries(COMMON_WORDS)
+    .map(([language, common]) => {
+      const set = new Set(words(common));
+      return { language, share: all.filter((word) => set.has(word)).length / all.length };
+    })
+    .sort((a, b) => b.share - a.share);
+  return best.share >= 0.12 && best.share >= second.share * 2 ? best.language : null;
+}

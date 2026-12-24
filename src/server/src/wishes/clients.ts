@@ -1,5 +1,5 @@
 import type { WishesConfig } from './config.js';
-import { fitTimedLyrics } from './lyrics.js';
+import { fitTimedLyrics, guessLanguage } from './lyrics.js';
 import { matchFiles, sameName } from './match.js';
 
 const USER_AGENT = 'KaraokeDock (https://github.com/haggardj2/KaraokeDock)';
@@ -323,8 +323,16 @@ export class Nightingale {
     await this.call('reanalyze_transcript', { target: { kind: 'hashes', hashes: [hash] } });
   }
 
+  /**
+   * Nightingale loads its whole speech model only to hear which language a song is in, which takes minutes
+   * without a GPU. When the published lyrics make that clear, it is told instead.
+   */
   async analyze(hash: string): Promise<void> {
-    await this.call('enqueue', { target: { kind: 'hashes', hashes: [hash] } });
+    const target = { kind: 'hashes', hashes: [hash] };
+    const found: any[] = await this.call('search_lrclib_lyrics', { fileHash: hash }).catch(() => []);
+    const language = guessLanguage((found[0]?.lines ?? []).join(' '));
+    if (language) await this.call('reanalyze_transcript', { target, language });
+    else await this.call('enqueue', { target });
   }
 
   /** The analysis queue entry: 'Queued', { Analyzing: percent }, { Failed: reason }, or undefined. */
