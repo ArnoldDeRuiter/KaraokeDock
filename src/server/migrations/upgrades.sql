@@ -384,6 +384,7 @@ CREATE TABLE IF NOT EXISTS song_wishes (
 
 ALTER TABLE song_wishes ADD COLUMN IF NOT EXISTS bad_copies INT NOT NULL DEFAULT 0;
 ALTER TABLE song_wishes ADD COLUMN IF NOT EXISTS lyrics_timed BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE song_wishes ADD COLUMN IF NOT EXISTS source_file TEXT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS song_wishes_open_song ON song_wishes (song_key)
   WHERE status NOT IN ('ready', 'failed');
