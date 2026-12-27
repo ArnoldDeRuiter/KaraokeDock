@@ -2,13 +2,14 @@ import express, { type RequestHandler, type Router } from 'express';
 import { resolveQueueRequester } from '../authenticatedSinger.js';
 import { query } from '../db.js';
 import { logger } from '../logger.js';
-import { searchSongs } from './clients.js';
+import { searchSongs, songsOfList } from './clients.js';
 import { getWishesConfig } from './config.js';
 import { musicLibrary } from './library.js';
 import { sameName } from './match.js';
-import { addWish, checkWish, listWishes, ownedSong } from './service.js';
+import { addList, addWish, checkWish, countWaiting, listWishes, ownedSong } from './service.js';
 
 const MAX_LENGTH = 200;
+const MAX_LIST_TEXT = 20_000;
 
 const text = (value: unknown) => (typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '');
 
@@ -22,7 +23,7 @@ export function createWishesRoutes(deps: {
   const config = getWishesConfig();
 
   router.get('/wishes', async (_req, res) => {
-    res.json({ enabled: config !== null, wishes: config ? await listWishes() : [] });
+    res.json({ enabled: config !== null, wishes: config ? await listWishes() : [], waiting: config ? await countWaiting() : 0 });
   });
   if (!config) return router;
 
@@ -60,6 +61,23 @@ export function createWishesRoutes(deps: {
     const { status, body } = await addWish(config, artist, title, singer, file);
     if (status === 201) deps.onChange();
     res.status(status).json(body);
+  });
+
+  router.post('/wishes/list', deps.queueLimiter, async (req, res) => {
+    const list = typeof req.body?.list === 'string' ? req.body.list.slice(0, MAX_LIST_TEXT) : '';
+    const found = await songsOfList(list, config.maxList).catch((error) => {
+      logger.warn('[wishes] list failed:', error);
+      return null;
+    });
+    if (!found) return res.status(502).json({ error: 'This playlist cannot be read. Is it public?' });
+    const songs = found.songs.map((song) => ({ artist: text(song.artist), title: text(song.title) }))
+      .filter((song) => song.artist && song.title && song.artist.length <= MAX_LENGTH && song.title.length <= MAX_LENGTH);
+    if (!songs.length) return res.status(400).json({ error: 'No songs found. Write "artist - title" on every line' });
+    const singer = await resolveQueueRequester(req.headers['x-session-token'], req.body);
+    if (!singer) return res.status(400).json({ error: 'Enter your name first' });
+    const counts = await addList(config, songs, singer);
+    if (counts.added) deps.onChange();
+    res.status(201).json({ ...counts, unread: found.unread.slice(0, 10) });
   });
 
   router.post('/wishes/:id/check', deps.queueLimiter, async (req, res) => {

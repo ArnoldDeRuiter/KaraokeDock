@@ -11,6 +11,8 @@ export interface WishesConfig {
   musicDir: string | null;
   maxOpenPerSinger: number;
   maxOpen: number;
+  /** Songs from lists that may wait at a time. */
+  maxList: number;
 }
 
 const url = (value: string | undefined) => (value ?? '').trim().replace(/\/+$/, '');
@@ -34,5 +36,6 @@ export function getWishesConfig(env: NodeJS.ProcessEnv = process.env): WishesCon
     musicDir: (env.MUSIC_DIR ?? '').trim() || null,
     maxOpenPerSinger: positive(env.WISHES_MAX_OPEN_PER_SINGER) ?? 3,
     maxOpen: positive(env.WISHES_MAX_OPEN) ?? 20,
+    maxList: positive(env.WISHES_MAX_LIST) ?? 100,
   };
 }

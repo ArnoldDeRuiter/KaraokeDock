@@ -106,3 +106,29 @@
   font-size: 20px;
   cursor: pointer;
 }
+
+.song-wishes-more {
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.song-wishes .song-wishes-list {
+  flex-direction: column;
+}
+
+.song-wishes textarea {
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+  resize: vertical;
+}

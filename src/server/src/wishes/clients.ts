@@ -43,6 +43,29 @@ export async function searchSongs(q: string, titlesFirst = false): Promise<SongH
   return hits.sort((a, b) => countWords(wanted, b.title) - countWords(wanted, a.title)).slice(0, 15);
 }
 
+const LIST_LINK = /^https?:\/\/(?:www\.)?deezer\.com\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?playlist\/(\d{1,15})(?:[?#]\S*)?$/i;
+
+/** The songs of a Deezer playlist link, or of a text with "artist - title" on every line. */
+export async function songsOfList(text: string, limit: number): Promise<{ songs: Pick<SongHit, 'artist' | 'title'>[]; unread: string[] }> {
+  const link = LIST_LINK.exec(text.trim());
+  if (link) {
+    const result = await request(`https://api.deezer.com/playlist/${link[1]}/tracks?limit=${limit}`, {}, 10_000);
+    if (result?.error) throw new Error(`Playlist failed: ${result.error.message}`);
+    return {
+      songs: (result?.data ?? []).map((row: any) => ({ artist: String(row.artist?.name ?? ''), title: String(row.title ?? '') }))
+        .filter((song: { artist: string; title: string }) => song.artist && song.title),
+      unread: [],
+    };
+  }
+  const songs = [], unread = [];
+  for (const line of text.split(/\r?\n/).map((part) => part.trim().replace(/^\d{1,3}[.)]\s+/, '').replace(/\s+/g, ' ')).filter(Boolean)) {
+    const parts = /^(.+?)\s+[-–—]\s+(.+)$/.exec(line);
+    if (parts) songs.push({ artist: parts[1], title: parts[2] });
+    else unread.push(line);
+  }
+  return { songs: songs.slice(0, limit), unread };
+}
+
 const quoted = (value: string) => `"${value.replace(/["\\]/g, ' ')}"`;
 
 /** MusicBrainz release groups that hold the song: studio albums first (easiest to find), then singles and EPs. */

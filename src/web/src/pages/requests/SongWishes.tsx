@@ -49,12 +49,15 @@ export default function SongWishes({
   const [titlesFirst, setTitlesFirst] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [list, setList] = useState<string | null>(null);
+  const [waiting, setWaiting] = useState(0);
 
   const load = useCallback(async () => {
     try {
       const state = await api("/api/wishes");
       setEnabled(state.enabled);
       setWishes(state.wishes);
+      setWaiting(state.waiting ?? 0);
     } catch {
       // Keep what is on screen; the next poll tries again.
     }
@@ -91,6 +94,32 @@ export default function SongWishes({
       setBusy(false);
       await load();
       setTimeout(() => void load(), 3000);
+    }
+  }
+
+  async function sendList() {
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await api("/api/wishes/list", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ list, requestedBy, singerUuid }),
+      });
+      setList(null);
+      setMessage(
+        [
+          `${result.added} ${result.added === 1 ? "song is" : "songs are"} being made ready, a few at a time.`,
+          result.known ? `${result.known} already known.` : "",
+          result.left ? `${result.left} left out: the list is full for now.` : "",
+          result.unread.length ? `Not understood: ${result.unread.join("; ")}` : "",
+        ].filter(Boolean).join(" "),
+      );
+      await load();
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -158,7 +187,33 @@ export default function SongWishes({
             />
             Search titles first
           </label>
+          <button type="button" className="song-wishes-more" aria-expanded={list !== null} onClick={() => setList(list === null ? "" : null)}>
+            Ask for a whole list
+          </button>
+          {list !== null && (
+            <form
+              className="song-wishes-list"
+              onSubmit={(event: FormEvent) => {
+                event.preventDefault();
+                void sendList();
+              }}
+            >
+              <textarea
+                value={list}
+                rows={6}
+                maxLength={20000}
+                placeholder={"A link to a public Deezer playlist, or:\nToto - Africa\nABBA - Waterloo"}
+                aria-label="Songs"
+                onChange={(event) => setList(event.target.value)}
+              />
+              <button type="submit" className="add-btn" disabled={busy || !list.trim()}>
+                {busy ? "…" : "Make them ready"}
+              </button>
+              <small>They get ready in the background and are not put in the play queue.</small>
+            </form>
+          )}
           {message && <p role="status">{message}</p>}
+          {waiting > 0 && !hits && <p>{waiting} more from lists waiting</p>}
           {hits && (
             <ul>
               {hits.length === 0 && <li>No songs found</li>}

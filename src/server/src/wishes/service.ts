@@ -31,6 +31,8 @@ export interface Wish {
   lyrics_timed: boolean;
   /** Chosen from the music folder: its path in there. */
   source_file: string | null;
+  /** From a whole list: made ready, but not put in the play queue. */
+  in_list: boolean;
   created_at: Date;
   step_started_at: Date;
 }
@@ -43,6 +45,8 @@ const MINUTE = 60_000;
 const GRAB_GRACE_MS = 2 * MINUTE;
 const LIMITS_MS = { searching: 30 * MINUTE, downloading: 12 * 60 * MINUTE, preparing: 3 * 60 * MINUTE };
 const MAX_BAD_COPIES = 3;
+/** Songs of a list that are worked on at a time; requests by singers go first. */
+const LIST_AT_ONCE = 3;
 const NOT_FOUND = 'Could not find this song';
 
 export class WishProcessor {
@@ -198,7 +202,7 @@ export class WishProcessor {
       if (!wish.lyrics_timed && await this.timeLyrics(wish, song.hash)) {
         return { detail: 'Timing the lyrics', song_hash: song.hash, lyrics_timed: true };
       }
-      await this.nightingale.addToPlaybackQueue(song.hash, song.sourceId);
+      if (!wish.in_list) await this.nightingale.addToPlaybackQueue(song.hash, song.sourceId);
       return { status: 'ready', detail: null, song_hash: song.hash };
     }
     const state = await this.nightingale.analysis(song.hash);
@@ -216,6 +220,13 @@ export class WishProcessor {
     const percent = state && typeof state === 'object' && 'Analyzing' in state ? `${state.Analyzing}%` : null;
     return { detail: percent, song_hash: song.hash };
   }
+}
+
+/** What to work on now: every request, and a few songs of the lists. */
+export function pickWishes(open: Wish[]): Wish[] {
+  const busy = open.filter((wish) => wish.in_list && wish.status !== 'new');
+  const waiting = open.filter((wish) => wish.in_list && wish.status === 'new');
+  return [...open.filter((wish) => !wish.in_list), ...busy, ...waiting.slice(0, Math.max(0, LIST_AT_ONCE - busy.length))];
 }
 
 async function save(wish: Wish, changes: Changes): Promise<boolean> {
@@ -245,7 +256,7 @@ export function startWishes(onChange: () => void): void {
       const open = await query<Wish>(
         `SELECT * FROM song_wishes WHERE status NOT IN ('ready', 'failed') ORDER BY id`,
       );
-      for (const wish of open.rows) {
+      for (const wish of pickWishes(open.rows)) {
         try {
           if (await save(wish, await processor.step(wish))) onChange();
         } catch (error) {
@@ -296,7 +307,7 @@ export async function checkWish(config: WishesConfig, id: number): Promise<{ sta
               song_path = NULL, song_hash = NULL, bad_copies = 0, lyrics_timed = FALSE, updated_at = now(), step_started_at = now()
         WHERE id = $1 AND status = 'failed'
           AND NOT EXISTS (SELECT 1 FROM song_wishes o WHERE o.song_key = song_wishes.song_key AND o.status NOT IN ('ready', 'failed'))
-          AND (SELECT count(*) FROM song_wishes o WHERE o.status NOT IN ('ready', 'failed')) < $3
+          AND (SELECT count(*) FROM song_wishes o WHERE o.status NOT IN ('ready', 'failed') AND NOT o.in_list) < $3
         RETURNING id`,
       [id, commandId, config.maxOpen],
     );
@@ -309,12 +320,41 @@ export async function checkWish(config: WishesConfig, id: number): Promise<{ sta
   }
 }
 
-const LIST = `SELECT id, artist, title, requested_by, status, detail, created_at FROM song_wishes`;
+const LIST = `SELECT id, artist, title, CASE WHEN in_list THEN NULL ELSE requested_by END AS requested_by, status, detail, created_at
+  FROM song_wishes`;
 
 export async function listWishes() {
   return (await query(
-    `${LIST} WHERE status NOT IN ('ready', 'failed') OR updated_at > now() - interval '1 day' ORDER BY id DESC LIMIT 50`,
+    `${LIST} WHERE (status NOT IN ('ready', 'failed') OR updated_at > now() - interval '1 day') AND NOT (in_list AND status = 'new')
+      ORDER BY in_list, id DESC LIMIT 50`,
   )).rows;
+}
+
+/** Songs of lists that nobody works on yet. */
+export async function countWaiting(): Promise<number> {
+  return (await query<{ waiting: number }>(`SELECT count(*)::int AS waiting FROM song_wishes WHERE in_list AND status = 'new'`)).rows[0].waiting;
+}
+
+/** Adds the songs of a whole list. What is already on its way, or was made ready through here before, is left out. */
+export async function addList(
+  config: WishesConfig, songs: { artist: string; title: string }[], singer: { id: bigint; display_name: string },
+): Promise<{ added: number; known: number; left: number }> {
+  const room = config.maxList - (await query<{ open: number }>(
+    `SELECT count(*)::int AS open FROM song_wishes WHERE in_list AND status NOT IN ('ready', 'failed')`,
+  )).rows[0].open;
+  const counts = { added: 0, known: 0, left: 0 };
+  for (const { artist, title } of songs) {
+    if (counts.added >= room) { counts.left++; continue; }
+    const added = await query(
+      `INSERT INTO song_wishes (artist, title, song_key, requested_by, singer_id, in_list)
+       SELECT $1, $2, $3, $4, $5, TRUE WHERE NOT EXISTS (SELECT 1 FROM song_wishes WHERE song_key = $3 AND status = 'ready')
+       ON CONFLICT (song_key) WHERE status NOT IN ('ready', 'failed') DO NOTHING RETURNING id`,
+      [artist, title, `${normalize(artist)}|${normalize(title)}`, singer.display_name, String(singer.id)],
+    );
+    if (added.rows[0]) counts.added++; else counts.known++;
+  }
+  runNow();
+  return counts;
 }
 
 /** The names to use for a file from the music folder: its tags, or else its path. */
@@ -331,9 +371,9 @@ export async function addWish(
 ): Promise<{ status: number; body: unknown }> {
   const songKey = `${normalize(artist)}|${normalize(title)}`;
   const open = await query<{ total: number; own: number; same: number }>(
-    `SELECT count(*)::int AS total,
-            (count(*) FILTER (WHERE singer_id = $1))::int AS own,
-            (count(*) FILTER (WHERE song_key = $2))::int AS same
+    `SELECT (count(*) FILTER (WHERE NOT in_list))::int AS total,
+            (count(*) FILTER (WHERE singer_id = $1 AND NOT in_list))::int AS own,
+            (count(*) FILTER (WHERE song_key = $2 AND NOT in_list))::int AS same
        FROM song_wishes WHERE status NOT IN ('ready', 'failed')`,
     [String(singer.id), songKey],
   );
@@ -343,6 +383,13 @@ export async function addWish(
     return { status: 429, body: { error: `You can have ${config.maxOpenPerSinger} songs on the way at a time` } };
   }
   if (total >= config.maxOpen) return { status: 429, body: { error: 'Too many songs on the way, try again later' } };
+  // Somebody wants to sing a song that a list already brought in: it goes first now, and into the play queue.
+  const promoted = await query(
+    `UPDATE song_wishes SET in_list = FALSE, requested_by = $2, singer_id = $3, updated_at = now()
+      WHERE song_key = $1 AND in_list AND status NOT IN ('ready', 'failed') RETURNING id, artist, title, status`,
+    [songKey, singer.display_name, String(singer.id)],
+  );
+  if (promoted.rows[0]) return { status: 201, body: promoted.rows[0] };
   const added = await query(
     `INSERT INTO song_wishes (artist, title, song_key, requested_by, singer_id, source_file) VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT (song_key) WHERE status NOT IN ('ready', 'failed') DO NOTHING RETURNING id, artist, title, status`,
