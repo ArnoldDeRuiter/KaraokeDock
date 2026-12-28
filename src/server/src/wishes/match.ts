@@ -45,6 +45,9 @@ export function sameName(a: string, b: string): boolean {
   return left !== '' && left === normalize(b);
 }
 
+/** The same for every spelling of one song. */
+export const nameKey = (artist: string, title: string) => `${normalize(artist)}|${normalize(title)}`;
+
 /** The title without additions that lyrics sites do not use, such as "(2016 Remaster)" or "(feat. X)". */
 export function songTitle(title: string): string {
   return title

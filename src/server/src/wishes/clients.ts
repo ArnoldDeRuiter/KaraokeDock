@@ -20,8 +20,19 @@ export interface SongHit {
   durationSec: number;
 }
 
-export async function searchSongs(q: string, titlesFirst = false): Promise<SongHit[]> {
-  const result = await request(`https://api.deezer.com/search?limit=${titlesFirst ? 50 : 15}&q=${encodeURIComponent(q)}`, {}, 10_000);
+/** Deezer's list of an artist's best known songs. Its search does not listen to artist:"name" any more (2026-12-28). */
+async function topSongsUrl(artist: string): Promise<string | null> {
+  const result = await request(`https://api.deezer.com/search/artist?limit=10&q=${encodeURIComponent(artist)}`, {}, 10_000);
+  const same = (result?.data ?? []).filter((row: any) => sameName(String(row.name ?? ''), artist))
+    .sort((a: any, b: any) => (Number(b.nb_fan) || 0) - (Number(a.nb_fan) || 0));
+  return same[0] ? `https://api.deezer.com/artist/${Number(same[0].id)}/top?limit=50` : null;
+}
+
+/** artist: only songs by this artist. Without it Deezer also gives songs that merely have the words somewhere. */
+export async function searchSongs(q: string, titlesFirst = false, artist: string | null = null): Promise<SongHit[]> {
+  const url = artist ? await topSongsUrl(artist) : `https://api.deezer.com/search?limit=${titlesFirst ? 50 : 15}&q=${encodeURIComponent(q)}`;
+  if (!url) return [];
+  const result = await request(url, {}, 10_000);
   if (result?.error) throw new Error(`Song search failed: ${result.error.message}`);
   const seen = new Set<string>();
   const hits: SongHit[] = (result?.data ?? [])
@@ -35,6 +46,7 @@ export async function searchSongs(q: string, titlesFirst = false): Promise<SongH
     .filter((hit: SongHit) => {
       const key = `${hit.artist}|${hit.title}`.toLowerCase();
       if (!hit.title || !hit.artist || seen.has(key)) return false;
+      if (artist && !sameName(hit.artist, artist)) return false;
       seen.add(key);
       return true;
     });
@@ -303,6 +315,17 @@ export class Nightingale {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+  }
+
+  /** Throws away what was made of a song: the voice and music apart, and the lyrics. */
+  async deleteCache(hash: string): Promise<void> {
+    await this.call('delete_song_cache', { target: { kind: 'hashes', hashes: [hash] } });
+  }
+
+  async dropFromPlaybackQueue(hash: string): Promise<void> {
+    for (const entry of await this.call('load_playback_queue')) {
+      if (entry.song?.file_hash === hash) await this.call('remove_playback_queue_entry', { id: entry.id });
+    }
   }
 
   async scan(): Promise<void> {

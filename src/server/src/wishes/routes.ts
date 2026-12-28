@@ -2,10 +2,11 @@ import express, { type RequestHandler, type Router } from 'express';
 import { resolveQueueRequester } from '../authenticatedSinger.js';
 import { query } from '../db.js';
 import { logger } from '../logger.js';
-import { searchSongs, songsOfList } from './clients.js';
+import { Nightingale, searchSongs, songsOfList } from './clients.js';
 import { getWishesConfig } from './config.js';
 import { musicLibrary } from './library.js';
-import { sameName } from './match.js';
+import { orderHits } from './order.js';
+import { removeSong } from './remove.js';
 import { addList, addWish, checkWish, countWaiting, listWishes, ownedSong } from './service.js';
 
 const MAX_LENGTH = 200;
@@ -32,9 +33,10 @@ export function createWishesRoutes(deps: {
     if (!q) return res.json([]);
     const titlesFirst = req.query.titles === '1';
     const library = musicLibrary(config.musicDir);
+    const artist = titlesFirst ? null : await library?.artist(q) ?? null;
     const [owned, online] = await Promise.all([
       library?.search(q, titlesFirst) ?? [],
-      searchSongs(q, titlesFirst).catch((error) => {
+      searchSongs(q, titlesFirst, artist).catch((error) => {
         logger.warn('[wishes] song search failed:', error);
         return null;
       }),
@@ -42,9 +44,8 @@ export function createWishesRoutes(deps: {
     if (!online && !owned.length) return res.status(502).json({ error: 'Song search is not available right now' });
     // Songs with a `file` are in the music folder already and need no download.
     const others = await Promise.all((online ?? [])
-      .filter((hit) => !owned.some((song) => sameName(song.artist, hit.artist) && sameName(song.title, hit.title)))
       .map(async (hit) => ({ ...hit, ...await library?.find(hit.artist, hit.title) })));
-    res.json([...owned.map((song, index) => ({ id: -1 - index, ...song })), ...others]);
+    res.json(orderHits(titlesFirst ? null : q, owned.map((song, index) => ({ id: -1 - index, ...song })), others));
   });
 
   router.post('/wishes', deps.queueLimiter, async (req, res) => {
@@ -78,6 +79,15 @@ export function createWishesRoutes(deps: {
     const counts = await addList(config, songs, singer);
     if (counts.added) deps.onChange();
     res.status(201).json({ ...counts, unread: found.unread.slice(0, 10) });
+  });
+
+  // Takes a song out of Nightingale. Its file is kept for a month, and the music folder is never touched.
+  router.post('/wishes/remove', deps.queueLimiter, async (req, res) => {
+    const hash = text(req.body?.hash);
+    if (!/^[0-9a-f]{8,64}$/.test(hash)) return res.status(400).json({ error: 'invalid song' });
+    const { status, body } = await removeSong(config, new Nightingale(config), hash);
+    if (status === 200) deps.onChange();
+    res.status(status).json(body);
   });
 
   router.post('/wishes/:id/check', deps.queueLimiter, async (req, res) => {

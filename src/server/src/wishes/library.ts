@@ -1,7 +1,7 @@
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { logger } from '../logger.js';
-import { countWords, normalize, OTHER_WORDS, sameName, words } from './match.js';
+import { countWords, nameKey, OTHER_WORDS, sameName, words } from './match.js';
 
 export interface OwnedSong {
   /** Path inside the music folder. */
@@ -18,7 +18,7 @@ interface Entry extends OwnedSong {
 
 const AUDIO = /\.(mp3|flac|m4a|aac|ogg|opus|wma|wav|aiff?)$/i;
 const MAX_AGE_MS = 60 * 60_000;
-const MAX_HITS = 5;
+const MAX_HITS = 300;
 
 const readable = (name: string) => name.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
 
@@ -39,8 +39,6 @@ const isLive = (song: OwnedSong) => OTHER_WORDS.test(`${song.album} ${song.title
 
 const plain = (song?: Entry): OwnedSong | null =>
   (song ? { file: song.file, artist: song.artist, album: song.album, title: song.title } : null);
-
-const nameKey = (artist: string, title: string) => `${normalize(artist)}|${normalize(title)}`;
 
 /** Searches a music folder by the names of its folders and files, so also what Lidarr does not recognise. */
 export class MusicLibrary {
@@ -93,6 +91,12 @@ export class MusicLibrary {
     logger.info(`[wishes] ${entries.length} songs in the music folder`);
   }
 
+  /** The artist with exactly this name, when there is music by them. */
+  async artist(name: string): Promise<string | null> {
+    await this.refresh();
+    return this.entries.find((song) => sameName(song.artist, name))?.artist ?? null;
+  }
+
   async search(q: string, titlesFirst = false): Promise<OwnedSong[]> {
     const wanted = words(q);
     if (!wanted.length) return [];
@@ -114,13 +118,13 @@ export class MusicLibrary {
       hits.push({ song, rank });
     }
     hits.sort((a, b) => a.rank - b.rank);
-    const found: OwnedSong[] = [];
+    const found = new Map<string, OwnedSong>();
     for (const { song } of hits) {
-      if (found.some((other) => sameName(other.title, song.title) && sameName(other.artist, song.artist))) continue;
-      found.push(plain(song)!);
-      if (found.length === MAX_HITS) break;
+      const name = nameKey(song.artist, song.title);
+      if (!found.has(name)) found.set(name, plain(song)!);
+      if (found.size === MAX_HITS) break;
     }
-    return found;
+    return [...found.values()];
   }
 
   /** A file the list holds, so a request can never name anything else on the disk. */
