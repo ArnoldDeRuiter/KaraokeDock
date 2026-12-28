@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { countWords, nameKey, words } from './match.js';
 
 interface Hit { artist: string; title: string }
@@ -16,4 +17,22 @@ export function orderHits<A extends Hit, B extends Hit>(q: string | null, owned:
   const seen = new Set(owned.map((song) => nameKey(song.artist, song.title)));
   const others = online.filter((hit) => !seen.has(nameKey(hit.artist, hit.title)));
   return [...owned.slice(0, best), ...others, ...owned.slice(best)];
+}
+
+/**
+ * Marks the songs that Nightingale has, with their hash and whether they can be sung now. The path counts too: it has the
+ * name a song was asked for with, and the tags in the file may say it differently.
+ */
+export function markSongs<T extends Hit>(hits: T[], songs: any[]): (T & { hash?: string; ready?: boolean })[] {
+  const known = new Map<string, any>();
+  for (const song of songs) {
+    const [artist, ...title] = path.parse(String(song.path)).name.split(' - ');
+    for (const key of [nameKey(artist, title.join(' - ')), nameKey(String(song.artist), String(song.title))]) {
+      if (!known.get(key)?.is_analyzed) known.set(key, song);
+    }
+  }
+  return hits.map((hit) => {
+    const song = known.get(nameKey(hit.artist, hit.title));
+    return song ? { ...hit, hash: song.file_hash, ready: song.is_analyzed === true } : hit;
+  });
 }

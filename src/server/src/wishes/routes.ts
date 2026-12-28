@@ -5,8 +5,8 @@ import { logger } from '../logger.js';
 import { Nightingale, searchSongs, songsOfList } from './clients.js';
 import { getWishesConfig } from './config.js';
 import { musicLibrary } from './library.js';
-import { orderHits } from './order.js';
-import { removeSong } from './remove.js';
+import { markSongs, orderHits } from './order.js';
+import { listRemoved, removeSong, restoreSong } from './remove.js';
 import { addList, addWish, checkWish, countWaiting, listWishes, ownedSong } from './service.js';
 
 const MAX_LENGTH = 200;
@@ -34,18 +34,19 @@ export function createWishesRoutes(deps: {
     const titlesFirst = req.query.titles === '1';
     const library = musicLibrary(config.musicDir);
     const artist = titlesFirst ? null : await library?.artist(q) ?? null;
-    const [owned, online] = await Promise.all([
+    const [owned, online, known] = await Promise.all([
       library?.search(q, titlesFirst) ?? [],
       searchSongs(q, titlesFirst, artist).catch((error) => {
         logger.warn('[wishes] song search failed:', error);
         return null;
       }),
+      new Nightingale(config).songs().catch(() => []),   // only for the marks
     ]);
     if (!online && !owned.length) return res.status(502).json({ error: 'Song search is not available right now' });
     // Songs with a `file` are in the music folder already and need no download.
     const others = await Promise.all((online ?? [])
       .map(async (hit) => ({ ...hit, ...await library?.find(hit.artist, hit.title) })));
-    res.json(orderHits(titlesFirst ? null : q, owned.map((song, index) => ({ id: -1 - index, ...song })), others));
+    res.json(markSongs(orderHits(titlesFirst ? null : q, owned.map((song, index) => ({ id: -1 - index, ...song })), others), known));
   });
 
   router.post('/wishes', deps.queueLimiter, async (req, res) => {
@@ -86,6 +87,17 @@ export function createWishesRoutes(deps: {
     const hash = text(req.body?.hash);
     if (!/^[0-9a-f]{8,64}$/.test(hash)) return res.status(400).json({ error: 'invalid song' });
     const { status, body } = await removeSong(config, new Nightingale(config), hash);
+    if (status === 200) deps.onChange();
+    res.status(status).json(body);
+  });
+
+  router.get('/wishes/removed', deps.searchLimiter, async (_req, res) => {
+    res.json(await listRemoved(config.songsDir));
+  });
+
+  router.post('/wishes/restore', deps.queueLimiter, async (req, res) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id : '';
+    const { status, body } = await restoreSong(config, new Nightingale(config), id);
     if (status === 200) deps.onChange();
     res.status(status).json(body);
   });

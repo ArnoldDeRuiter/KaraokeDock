@@ -9,6 +9,8 @@ interface SongHit {
   album: string;
   /** Set when the song is in the music folder already. */
   file?: string;
+  /** Set when Nightingale has the song: true when it can be sung now. */
+  ready?: boolean;
 }
 
 interface Wish {
@@ -223,10 +225,14 @@ export default function SongWishes({
                     <strong>{hit.title}</strong>
                     <small>{[hit.artist, hit.album].filter(Boolean).join(" · ")}</small>
                   </div>
-                  {hit.file && <small className="song-wishes-status ready">In your music</small>}
-                  <button type="button" className="add-btn" disabled={busy} onClick={() => void wish(hit)}>
-                    Ask
-                  </button>
+                  {(hit.ready || hit.file) && (
+                    <small className="song-wishes-status ready">{hit.ready ? "Ready to sing" : "In your music"}</small>
+                  )}
+                  {!hit.ready && (
+                    <button type="button" className="add-btn" disabled={busy} onClick={() => void wish(hit)}>
+                      Ask
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
